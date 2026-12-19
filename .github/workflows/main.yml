@@ -1,0 +1,157 @@
+name: Build DSH · macOS Intel
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: '源码来源：latest 包含预发布版，tag 需填写下方标签'
+        type: choice
+        options: [latest, tag, master]
+        default: latest
+        required: true
+      tag:
+        description: '仅选择 tag 时填写，例如 dsh-v0.3.0-rc.4'
+        type: string
+        required: false
+      cache:
+        description: '缓存 pnpm 依赖，减少重复下载'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26-intel
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: bash
+    env:
+      UPSTREAM: deepseek-ai/deepseek-harness
+      DSH_TELEMETRY_DISABLED: '1'
+    steps:
+      - name: 选择上游版本
+        id: source
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        env:
+          MODE: ${{ inputs.source }}
+          INPUT_TAG: ${{ inputs.tag }}
+        with:
+          result-encoding: string
+          retries: 2
+          script: |
+            const mode = process.env.MODE
+            const tag = process.env.INPUT_TAG.trim()
+            const pattern = /^dsh-v\d+\.\d+\.\d+(?:-[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?$/
+            if (mode === 'tag') {
+              if (!pattern.test(tag)) throw new Error('请填写完整的 DSH 标签，例如 dsh-v0.3.0-rc.4')
+              return `refs/tags/${tag}`
+            }
+            if (tag) throw new Error('指定标签时，请将源码来源设为 tag')
+            if (mode === 'master') return 'refs/heads/master'
+            if (mode !== 'latest') throw new Error('未知的源码来源')
+
+            // GitHub 的 /releases/latest 不包含预发布版，且上游还有其他组件的发布。
+            const [owner, repo] = process.env.UPSTREAM.split('/')
+            const releases = await github.paginate(github.rest.repos.listReleases, { owner, repo, per_page: 100 })
+            const latest = releases
+              .filter(release => !release.draft && release.published_at && pattern.test(release.tag_name))
+              .sort((left, right) => right.published_at.localeCompare(left.published_at))[0]
+            if (!latest) throw new Error('未找到已发布的 DSH 版本，请检查上游 Releases')
+            return `refs/tags/${latest.tag_name}`
+
+      - name: 检出官方源码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ steps.source.outputs.result }}
+          persist-credentials: false
+
+      # pnpm 11 没有独立的 darwin-x64 发行包，先安装 Node，再按上游 packageManager 安装 pnpm。
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '^24.22.3'
+          architecture: x64
+          package-manager-cache: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+        with:
+          cache: ${{ inputs.cache }}
+
+      - name: 核对源码、架构和工具链
+        id: meta
+        env:
+          SOURCE_REF: ${{ steps.source.outputs.result }}
+        run: |
+          version=$(node -p 'require("./apps/desktop/package.json").version')
+          commit=$(git rev-parse HEAD)
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9.-]+)?$ ]] ||
+             [[ "$SOURCE_REF" == refs/tags/* && "$SOURCE_REF" != "refs/tags/dsh-v$version" ]]; then
+            echo '::error::源码标签与 Desktop 版本不符，或版本格式无效'
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${commit:0:12}" >> "$GITHUB_OUTPUT"
+          {
+            echo "### DSH $version · macOS Intel"
+            echo "- 源码：${SOURCE_REF#refs/*/} · [$commit](https://github.com/$UPSTREAM/commit/$commit)"
+            echo "- 构建环境：macOS $(sw_vers -productVersion) / $(uname -m) · Node $(node -v) · pnpm $(pnpm -v)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$(uname -m)" != x86_64 || "$(node -p 'process.arch')" != x64 ]]; then
+            echo '::error::需要 Intel Mac 和 x64 Node.js'
+            exit 1
+          fi
+          node -e 'if (!require("./package.json").scripts["package:desktop:mac:x64:unsigned"]) throw Error("此版本不支持 Intel 本地打包")'
+          xcrun --find clang++
+          xcrun swift --version
+          df -h .
+
+      - name: 安装锁定依赖并预检打包环境
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run package:desktop:mac:x64:unsigned --check
+
+      - name: 构建 Intel DMG 并执行上游运行时冒烟检查
+        run: pnpm run package:desktop:mac:x64:unsigned
+
+      - name: 校验 DMG、应用架构和内置运行时
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          image="deepseek-harness-$VERSION-mac-x64-unsigned.dmg"
+          artifacts=apps/desktop/.desktop-build/targets/mac-x64/unsigned-artifacts
+          output="$RUNNER_TEMP/dsh-output"
+          mountpoint="$RUNNER_TEMP/dsh-image"
+          mkdir "$output" "$mountpoint"
+          mv "$artifacts/$image" "$output/"
+          cd "$output"
+          hdiutil verify "$image"
+          # 校验最终镜像中的文件，避免只检查编译机或打包前的中间产物。
+          hdiutil attach -readonly -nobrowse -mountpoint "$mountpoint" "$image"
+          trap 'hdiutil detach "$mountpoint"' EXIT
+          contents="$mountpoint/DeepSeek Harness.app/Contents"
+          for binary in \
+            "$contents/MacOS/DeepSeek Harness" \
+            "$contents/Frameworks/Electron Framework.framework/Electron Framework" \
+            "$contents/Resources/runtime/primary-runtime/dependencies/node/bin/node" \
+            "$contents/Resources/runtime/cli/link-entry" \
+            "$contents/Resources/app.asar.unpacked/lib/native/darwin-x64/"*.node; do
+            echo "检查 ${binary#"$contents"/}"
+            lipo "$binary" -verify_arch x86_64
+          done
+          minimum=$(plutil -extract LSMinimumSystemVersion raw -o - "$contents/Info.plist")
+          shasum -a 256 "$image" | tee SHA256SUMS.txt
+          {
+            echo "- 应用声明的最低 macOS 版本：$minimum"
+            echo "- SHA-256：$(cut -d ' ' -f 1 SHA256SUMS.txt)"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传 DMG 和校验文件
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dsh-${{ steps.meta.outputs.version }}-mac-x64-${{ steps.meta.outputs.short_sha }}
+          path: ${{ runner.temp }}/dsh-output/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
